@@ -9,13 +9,13 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from .evaluate import METRIC_COLUMNS, align_reference, compare
+from .evaluate import METRIC_COLUMNS, align_reference, compare, compare_modes
 from .kalman import filter_and_smooth
 from .nmea import NMEA_COLUMNS, read_nmea
-from .preprocess import preprocess
-from .report import plot_comparison, write_table
-from .simulate import simulate
-from .track import ENU_COLUMNS, WGS84_COLUMNS, insert_missing_epochs, read_track, to_enu
+from .preprocess import Preprocessed, preprocess
+from .report import plot_comparison, plot_modes, write_mode_table, write_table
+from .simulate import ROUTES, SIMULATED_MODE_NOISE_M, simulate, simulate_modes
+from .track import ENU_COLUMNS, WGS84_COLUMNS, Track, insert_missing_epochs, read_track, to_enu
 from .track import write_csv, write_track
 
 
@@ -52,6 +52,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     demo = commands.add_parser("simulate", help="generate and evaluate a reproducible flight")
     demo.add_argument("--seed", type=int, default=42)
+    demo.add_argument("--route", choices=ROUTES, default="default", help="航线预设")
     data = commands.add_parser("process", help="reconstruct observations from CSV files")
     data.add_argument("--observations", type=Path, required=True)
     data.add_argument("--reference", type=Path, help="reference CSV for evaluation")
@@ -65,7 +66,15 @@ def _parser() -> argparse.ArgumentParser:
     converter.add_argument("--out", type=Path, required=True, help="输出 CSV 路径")
     converter.add_argument("--date", type=date.fromisoformat,
                            help="无 RMC 日期时，指定首历元 UTC 日期（YYYY-MM-DD）")
-    for command in (demo, data):
+    modes = commands.add_parser("compare-modes", help="对比单系统和多模融合的轨迹精度")
+    modes.add_argument("--seed", type=int, default=42, help="模拟随机种子")
+    modes.add_argument("--route", choices=ROUTES, default="default", help="模拟航线预设")
+    modes.add_argument("--single", type=Path, help="单系统定位 CSV")
+    modes.add_argument("--multi", type=Path, help="多模融合定位 CSV")
+    modes.add_argument("--reference", type=Path, help="两模式共用的参考 CSV")
+    modes.add_argument("--coordinates", choices=("enu", "wgs84"), default="enu",
+                       help="输入 CSV 坐标格式")
+    for command in (demo, data, modes):
         command.add_argument("--out", type=Path, help="new folder for completed results")
         for flag, default, help_text in PARAMETERS:
             command.add_argument(f"--{flag}", type=_positive, default=default,
@@ -73,11 +82,52 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _reconstruct(
+    raw: Track, args: argparse.Namespace, *, allow_empty: bool = False,
+) -> tuple[Preprocessed, dict[str, Track]]:
+    """运行统一的预处理、线性常速度 Kalman 与离线 RTS 链路。"""
+    clean = preprocess(raw, args.jump_threshold_m, args.neighbor_window_s,
+                       args.max_accel_mps2, args.max_interp_span_s)
+    if allow_empty and not clean.trusted.any():
+        filtered = smooth = clean.track
+    else:
+        filtered, smooth = filter_and_smooth(
+            clean.track, clean.trusted, args.noise_h_m, args.noise_v_m,
+            args.acceleration_psd, args.initial_velocity_sigma_mps,
+        )
+    return clean, {"raw": raw, "preprocessed": clean.track, "kalman": filtered, "rts": smooth}
+
+
+def _write_trajectory(
+    path: Path, clean: Preprocessed, stages: dict[str, Track], aligned: Track | None,
+) -> None:
+    raw = stages["raw"]
+    source = np.where(clean.trusted, "measured", np.where(clean.rejected, "outlier", "missing"))
+    repaired = clean.track.valid & ~clean.trusted
+    names = ["time_s", "observation_status", "interpolated"]
+    values = [raw.t, source, repaired.astype(int)]
+    for stage, track in stages.items():
+        names.extend(f"{stage}_{column}" for column in ENU_COLUMNS)
+        values.extend(track.xyz.T)
+    if aligned is not None:
+        names.extend(f"reference_{column}" for column in ENU_COLUMNS)
+        values.extend(aligned.xyz.T)
+    write_csv(path, names, zip(*values))
+
+
+def _settings(args: argparse.Namespace) -> dict[str, float]:
+    names = [flag.replace("-", "_") for flag, _, _ in PARAMETERS]
+    return {name: getattr(args, name) for name in names}
+
+
 def _write_results(args: argparse.Namespace, folder: Path) -> None:
+    if args.command == "compare-modes":
+        _write_mode_results(args, folder)
+        return
     origin = None
     reference = None
     if args.command == "simulate":
-        reference, raw, labels = simulate(args.seed)
+        reference, raw, labels = simulate(args.seed, args.route)
         write_track(folder / "reference.csv", reference)
         write_track(folder / "observations.csv", raw)
         write_csv(folder / "simulation_flags.csv", ("time_s", "condition"), zip(raw.t, labels))
@@ -98,14 +148,7 @@ def _write_results(args: argparse.Namespace, folder: Path) -> None:
         if args.grid_step_s is not None:
             raw = insert_missing_epochs(raw, args.grid_step_s)
 
-    clean = preprocess(raw, args.jump_threshold_m, args.neighbor_window_s,
-                       args.max_accel_mps2, args.max_interp_span_s)
-    filtered, smooth = filter_and_smooth(
-        clean.track, clean.trusted, args.noise_h_m, args.noise_v_m,
-        args.acceleration_psd, args.initial_velocity_sigma_mps,
-    )
-    stages = {"raw": raw, "preprocessed": clean.track, "kalman": filtered, "rts": smooth}
-    source = np.where(clean.trusted, "measured", np.where(clean.rejected, "outlier", "missing"))
+    clean, stages = _reconstruct(raw, args)
     repaired = clean.track.valid & ~clean.trusted
     aligned = None
     if reference is not None:
@@ -116,32 +159,85 @@ def _write_results(args: argparse.Namespace, folder: Path) -> None:
         if not aligned.valid.any():
             print("No references align with observation epochs. Check time base and reference gaps.")
 
-    names = ["time_s", "observation_status", "interpolated"]
-    values = [raw.t, source, repaired.astype(int)]
-    for stage, track in stages.items():
-        names.extend(f"{stage}_{column}" for column in ENU_COLUMNS)
-        values.extend(track.xyz.T)
-    if aligned is not None:
-        names.extend(f"reference_{column}" for column in ENU_COLUMNS)
-        values.extend(aligned.xyz.T)
-    write_csv(folder / "trajectories.csv", names, zip(*values))
+    _write_trajectory(folder / "trajectories.csv", clean, stages, aligned)
     plot_comparison(folder / "comparison.png", stages, reference, aligned, args.overlap_m)
 
-    settings = {flag.replace("-", "_"): getattr(args, flag.replace("-", "_"))
-                for flag, _, _ in PARAMETERS}
     source_info = {"seed": args.seed} if args.command == "simulate" else {
         "observations": str(args.observations.resolve()),
         "reference": str(args.reference.resolve()) if args.reference else None,
         "grid_step_s": args.grid_step_s,
         "input_coordinates": args.coordinates,
     }
+    if args.command == "simulate" and args.route != "default":
+        source_info["route"] = args.route
     metadata = {
-        "mode": args.command, **source_info, "parameters": settings,
+        "mode": args.command, **source_info, "parameters": _settings(args),
         "output_coordinates": "ENU metres",
         "origin_lat_lon_alt_wgs84": origin.tolist() if origin is not None else None,
         "epochs": len(raw.t), "missing": int(np.count_nonzero(~raw.valid)),
         "outliers_rejected": int(np.count_nonzero(clean.rejected)),
         "interpolated": int(np.count_nonzero(repaired)),
+    }
+    (folder / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_mode_results(args: argparse.Namespace, folder: Path) -> None:
+    """在共用参考、时间轴和处理参数上比较两种接收模式。"""
+    inputs = {"single": args.single, "multi": args.multi, "reference": args.reference}
+    simulated = not any(inputs.values())
+    origin = None
+    if simulated:
+        if args.coordinates != "enu":
+            raise ValueError("模拟对比使用局部 ENU 坐标。")
+        reference, observations = simulate_modes(args.seed, args.route)
+        source = {"source": "simulation", "seed": args.seed, "route": args.route,
+                  "simulated_noise_h_v_m": SIMULATED_MODE_NOISE_M}
+    else:
+        if not all(inputs.values()):
+            raise ValueError("CSV 对比须同时指定 --single、--multi 和 --reference。")
+        if args.route != "default":
+            raise ValueError("--route 适用于模拟航线。")
+        columns = WGS84_COLUMNS if args.coordinates == "wgs84" else ENU_COLUMNS
+        reference = read_track(args.reference, columns)
+        single = read_track(args.single, columns)
+        multi = read_track(args.multi, columns)
+        if single.t.shape != multi.t.shape or not np.allclose(single.t, multi.t, rtol=0, atol=1e-6):
+            raise ValueError("两种模式须使用同一采样历元。请保留缺测行并统一 time_s。")
+        if not reference.valid.any():
+            raise ValueError("参考 CSV 没有有效的三维定位。")
+        observations = {"single": single, "multi": Track(single.t, multi.xyz)}
+        if args.coordinates == "wgs84":
+            origin = reference.xyz[np.flatnonzero(reference.valid)[0]]
+            reference = to_enu(reference, origin)
+            observations = {mode: to_enu(track, origin) for mode, track in observations.items()}
+        source = {"source": "csv", "input_coordinates": args.coordinates,
+                  "inputs": {name: str(path.resolve()) for name, path in inputs.items()}}
+
+    reference = align_reference(reference, observations["single"].t, args.reference_max_span_s)
+    if not reference.valid.any():
+        raise ValueError("参考轨迹与观测没有可评估的重叠历元，请检查时间基准。")
+    modes = {}
+    counts = {}
+    write_track(folder / "reference.csv", reference)
+    for mode, raw in observations.items():
+        clean, stages = _reconstruct(raw, args, allow_empty=True)
+        modes[mode] = stages
+        counts[mode] = {
+            "raw_fixes": int(np.count_nonzero(raw.valid)),
+            "raw_missing": int(np.count_nonzero(~raw.valid)),
+        }
+        write_track(folder / f"{mode}_observations.csv", raw)
+        _write_trajectory(folder / f"{mode}_trajectories.csv", clean, stages, reference)
+
+    rows = compare_modes(reference, modes, args.overlap_m)
+    write_csv(folder / "metrics.csv", ("mode", *METRIC_COLUMNS), rows)
+    write_mode_table(folder / "metrics.md", rows, args.overlap_m, simulated)
+    plot_modes(folder / "comparison.png", modes, reference, rows, simulated)
+    metadata = {
+        "mode": args.command, **source, "parameters": _settings(args),
+        "origin_lat_lon_alt_wgs84": origin.tolist() if origin is not None else None,
+        "epochs": len(reference.t), "reference_epochs": int(np.count_nonzero(reference.valid)),
+        "observations": counts,
     }
     (folder / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 

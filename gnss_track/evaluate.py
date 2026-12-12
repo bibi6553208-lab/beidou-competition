@@ -36,17 +36,43 @@ def align_reference(reference: Track, t: np.ndarray, max_span_s: float) -> Track
     return Track(t, target)
 
 
+def _scope_masks(
+    known: np.ndarray, common: np.ndarray, outage: np.ndarray,
+) -> tuple[tuple[str, np.ndarray, np.ndarray], ...]:
+    return (
+        ("common", known & common, known),
+        ("available", known, known),
+        ("outage", known & outage, known & outage),
+    )
+
+
 def compare(
     reference: Track, stages: dict[str, Track], threshold_m: float
 ) -> list[tuple]:
-    """Report shared epochs, individual availability, and observation gaps separately."""
-    known = reference.valid
-    common = known & np.logical_and.reduce([track.valid for track in stages.values()])
-    scopes = (
-        ("common", common, known),
-        ("available", known, known),
-        ("outage", known & ~stages["raw"].valid, known & ~stages["raw"].valid),
-    )
+    """在同一接收模式下统计各阶段的精度与覆盖率。"""
+    common = np.logical_and.reduce([track.valid for track in stages.values()])
+    scopes = _scope_masks(reference.valid, common, ~stages["raw"].valid)
+    return _score(reference, stages, threshold_m, scopes)
+
+
+def compare_modes(
+    reference: Track, modes: dict[str, dict[str, Track]], threshold_m: float,
+) -> list[tuple]:
+    """用统一参考历元评估各模式，遮挡口径使用所有原始缺测的并集。"""
+    tracks = [track for stages in modes.values() for track in stages.values()]
+    if any(not np.array_equal(track.t, reference.t) for track in tracks):
+        raise ValueError("接收模式和参考轨迹必须使用同一评估时间轴。")
+    common = np.logical_and.reduce([track.valid for track in tracks])
+    outage = np.logical_or.reduce([~stages["raw"].valid for stages in modes.values()])
+    scopes = _scope_masks(reference.valid, common, outage)
+    return [(mode, *row) for mode, stages in modes.items()
+            for row in _score(reference, stages, threshold_m, scopes)]
+
+
+def _score(
+    reference: Track, stages: dict[str, Track], threshold_m: float,
+    scopes: tuple[tuple[str, np.ndarray, np.ndarray], ...],
+) -> list[tuple]:
     rows = []
     for label, candidates, scope in scopes:
         total = np.count_nonzero(scope)

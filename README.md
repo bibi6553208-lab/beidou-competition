@@ -22,6 +22,22 @@ python -m venv .venv
 
 默认每次在 `outputs` 下生成一个带时间戳的目录。`--out` 可指定新的输出目录。查看参数用 `python -m gnss_track simulate --help` 或 `python -m gnss_track process --help`。
 
+## 单系统与多模融合对比
+
+~~~
+.\.venv\Scripts\python.exe -m gnss_track simulate --route circle --seed 42
+.\.venv\Scripts\python.exe -m gnss_track compare-modes --route figure-eight --seed 42
+.\.venv\Scripts\python.exe -m gnss_track compare-modes --single bds.csv --multi fused.csv --reference truth.csv --coordinates wgs84
+~~~
+
+`--route` 可选 `default`（原有多段航线）、`circle`（圆周）和 `figure-eight`（“8”字形）。三种预设均包含爬升、下降、定位跳点和楼宇遮挡。模拟对比在同一条航线上共享随机样本和跳点，给多模融合场景设定较低的定位噪声及较短的失锁区间。
+
+对比实测日志时，输入同一航段的两份已解算定位 CSV 和一份参考 CSV。两份定位 CSV 须使用同一采样时间轴，缺测时保留时间列并将坐标留空。WGS84 输入统一转换到以首个有效参考点为原点的 ENU 坐标系。参考轨迹按时间匹配与限界插值。
+
+`common` 使用两种模式所有阶段共同有效的参考历元，`available` 使用各阶段自身有效的参考历元，`outage` 使用任一模式原始定位缺测的参考历元。遮挡口径下仍有定位的模式也参与统计。`common` 和 `available` 的覆盖率以全部可对齐的参考历元为分母，`outage` 的覆盖率以缺测并集中可对齐的参考历元为分母。
+
+输出包括 `metrics.csv` 和 `metrics.md` 的 24 行指标、`comparison.png` 的轨迹与误差图、原始和各阶段轨迹 CSV，以及记录数据来源和处理参数的 `run.json`。
+
 ## 接入真实定位 CSV
 
 观测和参考使用相同坐标系、统一时间基准和 UTF-8 编码。`time_s` 是数值秒，可以使用共享起点的相对时间或 Unix 秒。读入时按时间排序，并检查每个时间戳唯一。多余列可保留。真实赛题文件使用其他列名、时间格式或高度基准时，可在导出时转换，也可扩展 `gnss_track/track.py` 内的 CSV 适配器。

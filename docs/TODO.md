@@ -83,13 +83,14 @@
 - **对应赛项**：模块一任务四 + 模块二真实收星要求
 - **具体内容**：在开阔环境（对比基准）与城市楼宇遮挡环境（单侧遮挡、楼间穿行、折返转弯）下使用接收机采集多组原始 NMEA 日志（记录卫星数、SNR、HDOP/VDOP、遮挡起止时刻），原始文件放入 `data/raw/`，测试台账放入 `docs/hardware/`。
 
-#### 6. 【下一项编码任务】单系统 vs 多模融合对比 & 复合轨迹扩展（队长 · Antigravity + Codex）
-- **对应赛项**：模块一任务二（10 分）与标准几何轨迹测试
-- **具体内容**：
-  - 在 `simulate.py` 新增圆周、“8”字形轨迹预设；
-  - 编写单系统（如仅 BDS / 仅 GPS）与多模融合（BDS+GPS+Galileo）日志的批量评估对比脚本，输出“原始 vs 基础滤波（线性 KF）vs 离线优化（RTS）”及“单模 vs 多模”双维度图表。
+#### 6. [x] 单系统与多模融合对比及复合轨迹扩展（队长 · Antigravity + Codex，已完成）
 
-#### 7. 质量字段辅助异常过滤与参数实测标定（队长 · Antigravity + Codex）
+- 对应模块一任务二及标准几何轨迹测试。
+- [x] 在 `gnss_track/simulate.py` 新增圆周（`circle`）与“8”字形（`figure-eight`）航线预设，两条航线均包含爬升、下降、跳点和楼宇遮挡。
+- [x] 新增 `compare-modes`，支持合成观测或对齐时间轴的定位 CSV。按 `common`、`available` 和 `outage` 三种口径输出单系统、多模融合各处理阶段的指标表、轨迹和误差图。
+- [x] 运行 `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`，31 项测试全部通过。默认 `seed 42` 的 6 个基准输出文件逐字节一致，分别为 `metrics.csv`、`trajectories.csv`、`observations.csv`、`reference.csv`、`simulation_flags.csv` 和 `run.json`。
+
+#### 7. 【下一项待推进】质量字段辅助异常过滤与参数实测标定（队长 · Antigravity + Codex）
 - **具体内容**：在不改变“预处理 + 线性 KF + RTS”主框架前提下，利用 NMEA 提取的 `fix_quality` / 卫星数 / `HDOP` 辅助 `preprocess.py` 识别连续成簇异常（如高 DOP 飘移段）；基于搭档采集的实测数据标定 `noise_h_m`、`noise_v_m`、`acceleration_psd`、`jump_threshold_m` 与 `max_interp_span_s`。
 
 #### 8. 低空物流无人机高精度定位与航迹监管原型软件开发（队长主责 · Antigravity + Codex，搭档配合真实硬件联调）

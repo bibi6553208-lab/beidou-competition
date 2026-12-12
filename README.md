@@ -3,6 +3,20 @@
 
 输入已经解算的定位点，输出预处理轨迹、前向 Kalman 滤波轨迹、离线 RTS 平滑轨迹和精度对比。适用于赛题轨迹还原和评估环节。本工程的 CSV 对接约定适用于已解算定位点，规程中的接收机、卫星信号和定位解算环节属于上游。
 
+## 桌面航迹监管原型
+
+在 Windows 工程目录运行。桌面窗口支持选择 NMEA 日志和回放倍速，也可填写 COM 端口与波特率后连接接收机。串口按 8N1、无流控接收报文。[Windows 串口配置](https://learn.microsoft.com/en-us/windows/win32/devio/configuring-a-communications-resource)
+
+~~~powershell
+.\.venv\Scripts\python.exe -m gnss_track monitor
+.\.venv\Scripts\python.exe -m gnss_track monitor --nmea receiver.nmea --replay-speed 10 --reference truth_wgs84.csv
+.\.venv\Scripts\python.exe -m gnss_track monitor --port COM3 --baudrate 9600 --grid-step-s 1 --loss-timeout-s 3
+~~~
+
+实时航迹使用固定 2 秒前视窗口确认孤立跳点，并逐历元推进线性常速度 Kalman 滤波。串口超时、接收机失锁、时间断档、跳点和启用门限后的高 HDOP 观测会进入告警列表。双击告警可查看详情。`--grid-step-s` 可为日志中省略的采样历元补空行，单次超过 1000 个采样间隔时保留原始断档。实时面板显示原始覆盖率、卫星数、DOP、SNR 和异常计数。
+
+回放结束或停止接收后，点击“离线 RTS”按整段观测执行短缺口修复、Kalman 和 RTS 还原。指定与日志使用同一时间基准的参考 CSV 后，面板显示共同历元的三维 RMSE、最大误差、CEP50/CEP95 和重合度。参考默认用 WGS84，可在界面切换为 ENU，或传入 `--reference-coordinates enu`。使用 ENU 参考时需与本次首个有效观测确定的局部原点一致。
+
 ## 运行模拟
 
 演示航线以 4 Hz 采样，覆盖直飞、双向转弯、爬升和下降。模拟数据叠加三轴高斯噪声，并在多个历元注入独立跳点及三段连续遮挡。使用相同种子可复现数据。

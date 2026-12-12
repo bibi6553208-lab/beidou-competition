@@ -1,5 +1,4 @@
-
-"""Constant-velocity Kalman filter and Rauch-Tung-Striebel smoother."""
+"""线性常速度 Kalman 滤波与 Rauch-Tung-Striebel 平滑。"""
 
 import numpy as np
 
@@ -10,7 +9,7 @@ IDENTITY = np.eye(6)
 
 
 def _motion(dt: float, acceleration_psd: float) -> tuple[np.ndarray, np.ndarray]:
-    # State order is E, N, U, vE, vN, vU. Integrate continuous white acceleration.
+    # 状态依次为 E、N、U 和三轴速度，过程噪声由白噪声加速度积分得到。
     transition = IDENTITY.copy()
     transition[:3, 3:] = np.eye(3) * dt
     covariance = acceleration_psd * np.kron(
@@ -23,6 +22,62 @@ def _symmetric(matrix: np.ndarray) -> np.ndarray:
     return (matrix + matrix.T) / 2
 
 
+class KalmanCV:
+    """串流与批处理共用的线性常速度滤波器。"""
+
+    def __init__(self, noise_h_m: float, noise_v_m: float, acceleration_psd: float,
+                 initial_velocity_sigma_mps: float):
+        self.measurement_cov = np.diag(np.square([noise_h_m, noise_h_m, noise_v_m]))
+        self.acceleration_psd = acceleration_psd
+        self.initial_velocity_sigma_mps = initial_velocity_sigma_mps
+        self.state = None
+        self.covariance = None
+        self.time_s = None
+
+    def initialize(self, time_s: float, observation: np.ndarray) -> None:
+        self.time_s = time_s
+        self.state = np.r_[observation, np.zeros(3)]
+        self.covariance = np.diag(
+            np.r_[np.diag(self.measurement_cov),
+                  np.full(3, self.initial_velocity_sigma_mps**2)]
+        )
+
+    def advance(self, time_s: float, observation: np.ndarray | None):
+        """更新位置和协方差，并返回离线回推需要的一步预测。"""
+        if self.state is None or self.time_s is None:
+            raise ValueError("Kalman 滤波需要首个可信观测来初始化。")
+        dt = time_s - self.time_s
+        if not dt > 0:
+            raise ValueError("Kalman 历元须按时间递增。")
+        transition, process_cov = _motion(dt, self.acceleration_psd)
+        predicted = transition @ self.state
+        prior = _symmetric(transition @ self.covariance @ transition.T + process_cov)
+        self.time_s = time_s
+        if observation is None:
+            self.state, self.covariance = predicted, prior
+        else:
+            cross_cov = prior @ POSITION.T
+            innovation_cov = POSITION @ cross_cov + self.measurement_cov
+            gain = np.linalg.solve(innovation_cov, cross_cov.T).T
+            self.state = predicted + gain @ (observation - predicted[:3])
+            # Joseph 形式缓解数值误差对协方差的影响。
+            residual = IDENTITY - gain @ POSITION
+            self.covariance = _symmetric(
+                residual @ prior @ residual.T + gain @ self.measurement_cov @ gain.T
+            )
+        return predicted, prior, transition
+
+    def observe(self, time_s: float, observation: np.ndarray | None) -> np.ndarray:
+        """推进在线滤波，首个可信定位前保持缺测。"""
+        if self.state is None:
+            if observation is None:
+                return np.full(3, np.nan)
+            self.initialize(time_s, observation)
+        else:
+            self.advance(time_s, observation)
+        return self.state[:3]
+
+
 def filter_and_smooth(
     track: Track,
     trusted: np.ndarray,
@@ -31,7 +86,7 @@ def filter_and_smooth(
     acceleration_psd: float,
     initial_velocity_sigma_mps: float,
 ) -> tuple[Track, Track]:
-    """Update only with direct fixes and use RTS to revise predictions using later fixes."""
+    """仅用可信实测更新滤波，再通过 RTS 利用后续观测修正历史轨迹。"""
     anchors = np.flatnonzero(trusted)
     if not len(anchors):
         raise ValueError("No usable position fix is available after preprocessing.")
@@ -42,36 +97,14 @@ def filter_and_smooth(
     updated_cov = np.empty((count, 6, 6))
     predicted_cov = np.empty_like(updated_cov)
     transitions = np.empty_like(updated_cov)
-    measurement_cov = np.diag(np.square([noise_h_m, noise_h_m, noise_v_m]))
-
-    updated[first] = np.r_[track.xyz[first], np.zeros(3)]
-    updated_cov[first] = np.diag(
-        np.r_[np.diag(measurement_cov), np.full(3, initial_velocity_sigma_mps**2)]
-    )
+    forward = KalmanCV(noise_h_m, noise_v_m, acceleration_psd, initial_velocity_sigma_mps)
+    forward.initialize(track.t[first], track.xyz[first])
+    updated[first], updated_cov[first] = forward.state, forward.covariance
     for i in range(first + 1, count):
-        dt = track.t[i] - track.t[i - 1]
-        transition, process_cov = _motion(dt, acceleration_psd)
-        transitions[i] = transition
-        predicted[i] = transition @ updated[i - 1]
-        predicted_cov[i] = _symmetric(transition @ updated_cov[i - 1] @ transition.T
-                                      + process_cov)
-        predicted_position = predicted[i, :3]
-        p = predicted_cov[i]
-        if trusted[i]:
-            cross_cov = p @ POSITION.T
-            innovation_cov = POSITION @ cross_cov + measurement_cov
-            gain = np.linalg.solve(innovation_cov, cross_cov.T).T
-            updated[i] = predicted[i] + gain @ (track.xyz[i] - predicted_position)
-            # Joseph form preserves symmetry and positive semidefiniteness numerically.
-            residual = IDENTITY - gain @ POSITION
-            updated_cov[i] = _symmetric(
-                residual @ p @ residual.T + gain @ measurement_cov @ gain.T
-            )
-        else:
-            updated[i] = predicted[i]
-            updated_cov[i] = p
+        observation = track.xyz[i] if trusted[i] else None
+        predicted[i], predicted_cov[i], transitions[i] = forward.advance(track.t[i], observation)
+        updated[i], updated_cov[i] = forward.state, forward.covariance
 
-    # The state recursion needs forward-pass covariances only.
     smoothed = updated.copy()
     for i in range(count - 2, first - 1, -1):
         cross_cov = updated_cov[i] @ transitions[i + 1].T

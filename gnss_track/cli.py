@@ -79,6 +79,18 @@ def _parser() -> argparse.ArgumentParser:
     _input_options(calibration, required=False)
     calibration.add_argument("--seed", type=int, default=42, help="合成遮挡场景的随机种子")
     calibration.add_argument("--profiles", type=Path, help="候选参数配置 JSON")
+    monitor = commands.add_parser("monitor", help="打开低空物流航迹监管桌面原型")
+    input_source = monitor.add_mutually_exclusive_group()
+    input_source.add_argument("--nmea", type=Path, help="启动后回放指定 NMEA 日志")
+    input_source.add_argument("--port", help="启动后打开指定 Windows COM 串口")
+    monitor.add_argument("--baudrate", type=int, default=9600, help="串口波特率")
+    monitor.add_argument("--replay-speed", type=_positive, default=1.0, help="日志回放倍速")
+    monitor.add_argument("--reference", type=Path, help="用于离线精度评估的参考 CSV")
+    monitor.add_argument("--reference-coordinates", choices=("enu", "wgs84"), default="wgs84",
+                         help="参考 CSV 坐标格式")
+    monitor.add_argument("--grid-step-s", type=_positive, help="用于补入缺失历元的名义采样间隔")
+    monitor.add_argument("--loss-timeout-s", type=_positive, default=3.0, help="串口静默告警秒数")
+    monitor.add_argument("--max-hdop", type=_positive, help="启用 HDOP 筛选门限")
     converter = commands.add_parser("convert-nmea", help="将 NMEA-0183 日志转换为 WGS84 CSV")
     converter.add_argument("--input", type=Path, required=True, help="接收机 NMEA 日志")
     converter.add_argument("--out", type=Path, required=True, help="输出 CSV 路径")
@@ -371,6 +383,15 @@ def _convert_nmea(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
+    if args.command == "monitor":
+        try:
+            from .monitor_ui import launch_monitor
+
+            parameters = {flag.replace("-", "_"): default for flag, default, _ in PARAMETERS}
+            launch_monitor(args, parameters)
+        except (ImportError, RuntimeError) as error:
+            parser.exit(status=2, message=f"启动监管窗口失败。{error}\n")
+        return
     if args.command == "convert-nmea":
         try:
             _convert_nmea(args)

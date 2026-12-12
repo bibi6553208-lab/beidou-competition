@@ -205,89 +205,132 @@ def _gsv_summary(epoch: _Epoch) -> tuple[int | None, float | None]:
     return visible, sum(snrs) / len(snrs) if snrs else None
 
 
+def _epoch_row(time_s: float, epoch: _Epoch) -> tuple:
+    position = epoch.gga.position if epoch.gga else _NO_POSITION
+    if epoch.rmc_status == "V" and epoch.rmc_talker in ("GN", epoch.gga_talker):
+        position = _NO_POSITION
+    quality = epoch.gga.quality if epoch.gga else None
+    gsa_used, gsa_hdop, vdop = epoch.gsa or (None, None, None)
+    used = epoch.gga.satellites_used if epoch.gga else None
+    hdop = epoch.gga.hdop if epoch.gga else None
+    visible, snr = _gsv_summary(epoch)
+    return (time_s, *position, quality, epoch.rmc_status,
+            used if used is not None else gsa_used, visible,
+            hdop if hdop is not None else gsa_hdop, vdop, snr)
+
+
+class NmeaParser:
+    """共用的逐行解析器，串口可取出已完成的历元。"""
+
+    def __init__(self):
+        self.epochs: dict[int, _Epoch] = {}
+        self.cycles: dict[tuple[str, str], _GsvCycle] = {}
+        self.latest: int | None = None
+        self.current: _Epoch | None = None
+        self.origin_date: date | None = None
+        self.last_emitted: int | None = None
+        self.offset_us: int | None = None
+        self.time_basis = "首历元相对秒"
+        self.bad_checksum = 0
+        self.malformed = 0
+        self.late = 0
+
+    def feed(self, entry: str) -> None:
+        line = entry.strip()
+        match = _HEADER.match(line)
+        if not match:
+            return
+        talker, kind = match.groups()
+        fields = _checksum_fields(line)
+        if fields is None:
+            self.bad_checksum += 1
+            return
+        try:
+            if kind in ("GGA", "RMC"):
+                clock = _clock_us(fields[1])
+                if kind == "GGA":
+                    gga = _parse_gga(fields)
+                    day = None
+                else:
+                    status = fields[2]
+                    if status not in ("A", "V"):
+                        raise ValueError("无效的 RMC 定位状态")
+                    day = _rmc_date(fields[9]) if len(fields) > 9 else None
+                    if len(fields) > 12 and fields[12] == "N":
+                        status = "V"
+
+                instant = clock
+                if self.latest is not None:
+                    instant += (self.latest - clock + _DAY_US // 2) // _DAY_US * _DAY_US
+                if day is not None:
+                    if self.origin_date is None:
+                        self.origin_date = day - timedelta(days=instant // _DAY_US)
+                    instant = (day - self.origin_date).days * _DAY_US + clock
+                if self.last_emitted is not None and instant <= self.last_emitted:
+                    self.late += 1
+                    self.current = None
+                    self.cycles.clear()
+                    return
+                self.latest = instant if self.latest is None else max(self.latest, instant)
+                epoch = self.epochs.setdefault(instant, _Epoch())
+                if epoch is not self.current:
+                    self.cycles.clear()
+                    self.current = epoch
+                if kind == "GGA" and (epoch.gga_talker != "GN" or talker == "GN"):
+                    epoch.gga, epoch.gga_talker = gga, talker
+                if kind == "RMC" and (epoch.rmc_talker != "GN" or talker == "GN"):
+                    epoch.rmc_status, epoch.rmc_talker = status, talker
+            elif self.current is not None and kind == "GSA":
+                _keep_gsa(fields, talker, self.current)
+            elif self.current is not None:
+                _keep_gsv(fields, talker, self.current, self.cycles)
+        except (ValueError, IndexError, OverflowError):
+            self.malformed += 1
+
+    def drain(self, *, final: bool = False, start_date: date | None = None) -> list[tuple]:
+        """保留最新历元接收同历元质量字段，停止接收时交付剩余历元。"""
+        ready = sorted(instant for instant in self.epochs if final or instant < self.latest)
+        if not ready:
+            return []
+        if self.offset_us is None:
+            origin = self.origin_date
+            if origin is None and start_date is not None:
+                origin = start_date - timedelta(days=ready[0] // _DAY_US)
+            if origin is not None:
+                self.offset_us = timegm(origin.timetuple()) * 1_000_000
+                self.time_basis = "UTC Unix 秒"
+            else:
+                self.offset_us = -ready[0]
+        rows = []
+        for instant in ready:
+            epoch = self.epochs.pop(instant)
+            rows.append(_epoch_row((instant + self.offset_us) / 1_000_000, epoch))
+            if epoch is self.current:
+                self.current = None
+                self.cycles.clear()
+        self.last_emitted = ready[-1]
+        return rows
+
+
+def _keep_gsa(fields: list[str], talker: str, epoch: _Epoch) -> None:
+    fix_type = _count(fields[2])
+    if fix_type not in (1, 2, 3):
+        raise ValueError("无效的 GSA 定位类型")
+    used = sum(bool(value) for value in fields[3:15]) if fix_type > 1 else 0
+    hdop = _number(fields[16], nonnegative=True)
+    vdop = _number(fields[17], nonnegative=True)
+    if epoch.gsa_talker != "GN" or talker == "GN":
+        epoch.gsa = (used, hdop, vdop)
+        epoch.gsa_talker = talker
+
+
 def read_nmea(path: Path, start_date: date | None = None) -> NmeaRecords:
     """按 UTC 时刻合并 GGA/RMC，并将紧随其后的 GSA/GSV 质量数据附至该历元。"""
-    epochs: dict[int, _Epoch] = {}
-    cycles: dict[tuple[str, str], _GsvCycle] = {}
-    latest = None
-    current = None
-    origin_date = None
-    bad_checksum = malformed = 0
+    parser = NmeaParser()
     with path.open(encoding="utf-8-sig", errors="replace") as log:
         for entry in log:
-            line = entry.strip()
-            match = _HEADER.match(line)
-            if not match:
-                continue
-            talker, kind = match.groups()
-            fields = _checksum_fields(line)
-            if fields is None:
-                bad_checksum += 1
-                continue
-            try:
-                if kind in ("GGA", "RMC"):
-                    clock = _clock_us(fields[1])
-                    if kind == "GGA":
-                        gga = _parse_gga(fields)
-                        day = None
-                    else:
-                        status = fields[2]
-                        if status not in ("A", "V"):
-                            raise ValueError("无效的 RMC 定位状态")
-                        day = _rmc_date(fields[9]) if len(fields) > 9 else None
-                        if len(fields) > 12 and fields[12] == "N":
-                            status = "V"
-
-                    # 无日期语句沿最近的 UTC 日展开，允许午夜附近少量乱序。
-                    instant = clock
-                    if latest is not None:
-                        instant += (latest - clock + _DAY_US // 2) // _DAY_US * _DAY_US
-                    if day is not None:
-                        if origin_date is None:
-                            origin_date = day - timedelta(days=instant // _DAY_US)
-                        instant = (day - origin_date).days * _DAY_US + clock
-                    latest = instant if latest is None else max(latest, instant)
-                    epoch = epochs.setdefault(instant, _Epoch())
-                    if epoch is not current:
-                        cycles.clear()
-                        current = epoch
-                    if kind == "GGA" and (current.gga_talker != "GN" or talker == "GN"):
-                        current.gga, current.gga_talker = gga, talker
-                    if kind == "RMC" and (current.rmc_talker != "GN" or talker == "GN"):
-                        current.rmc_status, current.rmc_talker = status, talker
-                elif current is not None and kind == "GSA":
-                    fix_type = _count(fields[2])
-                    if fix_type not in (1, 2, 3):
-                        raise ValueError("无效的 GSA 定位类型")
-                    used = sum(bool(value) for value in fields[3:15]) if fix_type > 1 else 0
-                    hdop = _number(fields[16], nonnegative=True)
-                    vdop = _number(fields[17], nonnegative=True)
-                    if current.gsa_talker != "GN" or talker == "GN":
-                        current.gsa = (used, hdop, vdop)
-                        current.gsa_talker = talker
-                elif current is not None:
-                    _keep_gsv(fields, talker, current, cycles)
-            except (ValueError, IndexError, OverflowError):
-                malformed += 1
-
-    if not epochs:
+            parser.feed(entry)
+    rows = parser.drain(final=True, start_date=start_date)
+    if not rows:
         raise ValueError(f"{path} 中没有通过校验且含有效 UTC 时刻的 GGA/RMC 报文。")
-    if origin_date is None and start_date is not None:
-        origin_date = start_date - timedelta(days=min(epochs) // _DAY_US)
-    time_basis = "首历元相对秒" if origin_date is None else "UTC Unix 秒"
-    offset_us = -min(epochs) if origin_date is None else timegm(origin_date.timetuple()) * 1_000_000
-
-    rows = []
-    for instant, epoch in sorted(epochs.items()):
-        position = epoch.gga.position if epoch.gga else _NO_POSITION
-        if epoch.rmc_status == "V" and epoch.rmc_talker in ("GN", epoch.gga_talker):
-            position = _NO_POSITION
-        quality = epoch.gga.quality if epoch.gga else None
-        gsa_used, gsa_hdop, vdop = epoch.gsa or (None, None, None)
-        used = epoch.gga.satellites_used if epoch.gga else None
-        hdop = epoch.gga.hdop if epoch.gga else None
-        visible, snr = _gsv_summary(epoch)
-        rows.append(((instant + offset_us) / 1_000_000, *position, quality, epoch.rmc_status,
-                     used if used is not None else gsa_used, visible,
-                     hdop if hdop is not None else gsa_hdop, vdop, snr))
-    return NmeaRecords(rows, time_basis, bad_checksum, malformed)
+    return NmeaRecords(rows, parser.time_basis, parser.bad_checksum, parser.malformed)

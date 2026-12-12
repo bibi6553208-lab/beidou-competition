@@ -16,6 +16,7 @@
 - [x] 本科组官方技术规程（`BRICS2026-ST-170`）完成拆解与文档对齐（`PLAN.md`、`BRICS2026-ST-170-本科组规程摘要.md`）
 - [x] 团队协同硬性规范文件落地（`GEMINI.md`、`AGENTS.md`、`docs/TODO.md`）
 - [x] **P0-1 完成**：NMEA-0183 解析与标准 CSV 转换适配器落地（`gnss_track/nmea.py`、`cli.py convert-nmea`、`tests/test_nmea.py` 5 项测试全部通过）
+- [x] **P0-2 完成**。工程自动化单元测试套件和种子 42 数值回归已通过验收。
 
 ### 1.2 已跑通仿真基准指标（直接引用 `outputs/demo-seed42`）
 - **复现命令**：`.\.venv\Scripts\python.exe -m gnss_track simulate --seed 42`
@@ -59,11 +60,12 @@
   - [x] 新增 `tests/__init__.py` 与 `tests/test_nmea.py`（5 项单元测试全部通过）；
   - [x] **验证结果**：合成 NMEA（481 历元含 82 丢星历元）经 `convert-nmea` + `process` 重建后，399 共同历元 RTS RMSE 为 `0.99 m`，82 丢星历元 RTS RMSE 为 `2.45 m`；`--seed 42` 仿真回归保持一致。
 
-#### 2. 【下一步第 1 优先编码任务】工程自动化单元测试套件（队长 · Codex）
-- **具体内容**：
-  - [ ] 在 `tests/` 下补充核心模块单元测试，覆盖 `track.py`（ENU/WGS84 CSV 读取、WGS84→ENU 转换、`insert_missing_epochs` 断档补历元）、`preprocess.py`（双侧邻点跳点剔除与 `≤ 2.0 s` 短缺口插值边界）、`kalman.py`（线性 CV 更新、Joseph 协方差更新与 RTS 反向平滑）及 `evaluate.py`（`common`/`available`/`outage` 评估口径）；
-  - [ ] 固化 `simulate --seed 42` 关键数值回归断言，确保后续算法和原型开发不破坏现有基准指标。
-- **验收标准**：`.\.venv\Scripts\python.exe -m unittest discover -s tests -v` 全部通过。
+#### 2. [x] 工程自动化单元测试套件（队长 · Codex，已完成）
+
+- [x] 新增 5 个测试文件 `tests/test_track.py`、`tests/test_preprocess.py`、`tests/test_kalman.py`、`tests/test_evaluate.py` 和 `tests/test_seed42_regression.py`。
+- [x] `seed 42` 回归覆盖 `common`、`available`、`outage` 三种口径和四个处理阶段的全部 12 行指标。精确断言样本数及 `481/82/14/20`（总历元、丢星历元、剔除跳点、插值修复历元），浮点指标的绝对容差为 `1e-6`。
+- [x] RTS 三维 RMSE 在 `common`、`available`、`outage` 下分别为 `0.987761 m`、`1.353090 m`、`2.447862 m`。
+- [x] 运行 `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`，25 项测试全部通过。
 
 #### 3. 硬件连接、烧录与多模配置清单整理（搭档 · DeepSeek）
 - **对应赛项**：模块一任务一（15 分）及无资料盲操规范
@@ -81,7 +83,7 @@
 - **对应赛项**：模块一任务四 + 模块二真实收星要求
 - **具体内容**：在开阔环境（对比基准）与城市楼宇遮挡环境（单侧遮挡、楼间穿行、折返转弯）下使用接收机采集多组原始 NMEA 日志（记录卫星数、SNR、HDOP/VDOP、遮挡起止时刻），原始文件放入 `data/raw/`，测试台账放入 `docs/hardware/`。
 
-#### 6. 单系统 vs 多模融合对比 & 复合轨迹扩展（队长 · Antigravity + Codex）
+#### 6. 【下一项编码任务】单系统 vs 多模融合对比 & 复合轨迹扩展（队长 · Antigravity + Codex）
 - **对应赛项**：模块一任务二（10 分）与标准几何轨迹测试
 - **具体内容**：
   - 在 `simulate.py` 新增圆周、“8”字形轨迹预设；

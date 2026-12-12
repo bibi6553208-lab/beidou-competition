@@ -2,6 +2,7 @@
 """Command-line entry points for simulated and recorded GNSS trajectories."""
 
 import argparse
+from dataclasses import asdict
 from datetime import date, datetime
 import json
 from pathlib import Path
@@ -9,14 +10,16 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from .calibration import CalibrationProfile, demo_profiles, read_profiles, simulate_quality
 from .evaluate import METRIC_COLUMNS, align_reference, compare, compare_modes
 from .kalman import filter_and_smooth
 from .nmea import NMEA_COLUMNS, read_nmea
 from .preprocess import Preprocessed, preprocess
+from .quality import QualityGate
 from .report import plot_comparison, plot_modes, write_mode_table, write_table
 from .simulate import ROUTES, SIMULATED_MODE_NOISE_M, simulate, simulate_modes
 from .track import ENU_COLUMNS, WGS84_COLUMNS, Track, insert_missing_epochs, read_track, to_enu
-from .track import write_csv, write_track
+from .track import read_track_with_quality, write_csv, write_track
 
 
 PARAMETERS = (
@@ -47,6 +50,16 @@ def _positive(value: str) -> float:
     return result
 
 
+def _input_options(command: argparse.ArgumentParser, *, required: bool) -> None:
+    command.add_argument("--observations", type=Path, required=required, help="定位观测 CSV")
+    command.add_argument("--reference", type=Path, help="评估用参考 CSV")
+    command.add_argument("--coordinates", choices=("enu", "wgs84"), default="enu",
+                         help="输入坐标格式")
+    command.add_argument("--origin", type=_finite, nargs=3, metavar=("LAT", "LON", "ALT"),
+                         help="局部 ENU 原点的 WGS84 经纬度和椭球高")
+    command.add_argument("--grid-step-s", type=_positive, help="用于补入缺失历元的名义采样间隔")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Offline GNSS trajectory reconstruction.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -54,13 +67,18 @@ def _parser() -> argparse.ArgumentParser:
     demo.add_argument("--seed", type=int, default=42)
     demo.add_argument("--route", choices=ROUTES, default="default", help="航线预设")
     data = commands.add_parser("process", help="reconstruct observations from CSV files")
-    data.add_argument("--observations", type=Path, required=True)
-    data.add_argument("--reference", type=Path, help="reference CSV for evaluation")
-    data.add_argument("--coordinates", choices=("enu", "wgs84"), default="enu")
-    data.add_argument("--origin", type=_finite, nargs=3, metavar=("LAT", "LON", "ALT"),
-                      help="fixed WGS84 ENU origin, defaulting to the first valid observation")
-    data.add_argument("--grid-step-s", type=_positive,
-                      help="nominal sample interval for adding absent epochs inside long gaps")
+    _input_options(data, required=True)
+    data.add_argument("--allowed-fix-quality", nargs="+", type=int, help="可接受的 GGA 定位质量代码")
+    data.add_argument("--min-satellites-used", type=int, help="最少使用卫星数")
+    data.add_argument("--max-hdop", type=_finite, help="HDOP 上限")
+    data.add_argument("--max-vdop", type=_finite, help="VDOP 上限")
+    data.add_argument("--min-snr-dbhz", type=_finite, help="平均 SNR 下限")
+    data.add_argument("--missing-quality", choices=("keep", "reject"), default="keep",
+                      help="启用门限的质量值未知时保留或剔除该观测")
+    calibration = commands.add_parser("calibrate", help="在统一观测和真值上比较质量及滤波参数")
+    _input_options(calibration, required=False)
+    calibration.add_argument("--seed", type=int, default=42, help="合成遮挡场景的随机种子")
+    calibration.add_argument("--profiles", type=Path, help="候选参数配置 JSON")
     converter = commands.add_parser("convert-nmea", help="将 NMEA-0183 日志转换为 WGS84 CSV")
     converter.add_argument("--input", type=Path, required=True, help="接收机 NMEA 日志")
     converter.add_argument("--out", type=Path, required=True, help="输出 CSV 路径")
@@ -74,7 +92,7 @@ def _parser() -> argparse.ArgumentParser:
     modes.add_argument("--reference", type=Path, help="两模式共用的参考 CSV")
     modes.add_argument("--coordinates", choices=("enu", "wgs84"), default="enu",
                        help="输入 CSV 坐标格式")
-    for command in (demo, data, modes):
+    for command in (demo, data, modes, calibration):
         command.add_argument("--out", type=Path, help="new folder for completed results")
         for flag, default, help_text in PARAMETERS:
             command.add_argument(f"--{flag}", type=_positive, default=default,
@@ -84,10 +102,12 @@ def _parser() -> argparse.ArgumentParser:
 
 def _reconstruct(
     raw: Track, args: argparse.Namespace, *, allow_empty: bool = False,
+    quality_rejected: np.ndarray | None = None,
 ) -> tuple[Preprocessed, dict[str, Track]]:
     """运行统一的预处理、线性常速度 Kalman 与离线 RTS 链路。"""
     clean = preprocess(raw, args.jump_threshold_m, args.neighbor_window_s,
-                       args.max_accel_mps2, args.max_interp_span_s)
+                       args.max_accel_mps2, args.max_interp_span_s,
+                       quality_rejected=quality_rejected)
     if allow_empty and not clean.trusted.any():
         filtered = smooth = clean.track
     else:
@@ -100,9 +120,12 @@ def _reconstruct(
 
 def _write_trajectory(
     path: Path, clean: Preprocessed, stages: dict[str, Track], aligned: Track | None,
+    *, quality: dict[str, np.ndarray] | None = None, quality_rejected: np.ndarray | None = None,
 ) -> None:
     raw = stages["raw"]
     source = np.where(clean.trusted, "measured", np.where(clean.rejected, "outlier", "missing"))
+    if quality_rejected is not None:
+        source = np.where(quality_rejected, "quality_rejected", source)
     repaired = clean.track.valid & ~clean.trusted
     names = ["time_s", "observation_status", "interpolated"]
     values = [raw.t, source, repaired.astype(int)]
@@ -112,6 +135,9 @@ def _write_trajectory(
     if aligned is not None:
         names.extend(f"reference_{column}" for column in ENU_COLUMNS)
         values.extend(aligned.xyz.T)
+    if quality:
+        names.extend(quality)
+        values.extend(quality.values())
     write_csv(path, names, zip(*values))
 
 
@@ -120,35 +146,60 @@ def _settings(args: argparse.Namespace) -> dict[str, float]:
     return {name: getattr(args, name) for name in names}
 
 
+def _load_observations(args: argparse.Namespace, *, with_quality: bool):
+    """加载观测和参考，在补历元时保持质量值与原始时间戳一一对应。"""
+    columns = WGS84_COLUMNS if args.coordinates == "wgs84" else ENU_COLUMNS
+    if with_quality:
+        raw, quality = read_track_with_quality(args.observations, columns)
+    else:
+        raw, quality = read_track(args.observations, columns), {}
+    reference = read_track(args.reference, columns) if args.reference else None
+    if not raw.valid.any():
+        raise ValueError("Observation CSV contains no valid position fixes.")
+    origin = None
+    if args.coordinates == "wgs84":
+        origin = np.asarray(args.origin) if args.origin else raw.xyz[raw.valid][0].copy()
+        raw = to_enu(raw, origin)
+        if reference is not None:
+            reference = to_enu(reference, origin)
+    elif args.origin:
+        raise ValueError("--origin requires --coordinates wgs84.")
+    if args.grid_step_s is not None:
+        expanded = insert_missing_epochs(raw, args.grid_step_s)
+        if quality and len(expanded.t) != len(raw.t):
+            indices = np.searchsorted(expanded.t, raw.t)
+            for field, samples in quality.items():
+                padded = np.full(len(expanded.t), np.nan)
+                padded[indices] = samples
+                quality[field] = padded
+        raw = expanded
+    return raw, reference, origin, quality
+
+
 def _write_results(args: argparse.Namespace, folder: Path) -> None:
     if args.command == "compare-modes":
         _write_mode_results(args, folder)
         return
+    if args.command == "calibrate":
+        _write_calibration(args, folder)
+        return
     origin = None
-    reference = None
+    gate = QualityGate()
+    quality = {}
+    rejected = unknown = None
     if args.command == "simulate":
         reference, raw, labels = simulate(args.seed, args.route)
         write_track(folder / "reference.csv", reference)
         write_track(folder / "observations.csv", raw)
         write_csv(folder / "simulation_flags.csv", ("time_s", "condition"), zip(raw.t, labels))
     else:
-        columns = WGS84_COLUMNS if args.coordinates == "wgs84" else ENU_COLUMNS
-        raw = read_track(args.observations, columns)
-        if args.reference:
-            reference = read_track(args.reference, columns)
-        if not raw.valid.any():
-            raise ValueError("Observation CSV contains no valid position fixes.")
-        if args.coordinates == "wgs84":
-            origin = np.asarray(args.origin) if args.origin else raw.xyz[raw.valid][0].copy()
-            raw = to_enu(raw, origin)
-            if reference is not None:
-                reference = to_enu(reference, origin)
-        elif args.origin:
-            raise ValueError("--origin requires --coordinates wgs84.")
-        if args.grid_step_s is not None:
-            raw = insert_missing_epochs(raw, args.grid_step_s)
+        gate = QualityGate(args.allowed_fix_quality, args.min_satellites_used,
+                           args.max_hdop, args.max_vdop, args.min_snr_dbhz, args.missing_quality)
+        raw, reference, origin, quality = _load_observations(args, with_quality=gate.enabled)
+        if gate.enabled:
+            rejected, unknown = gate.assess(raw.valid, quality)
 
-    clean, stages = _reconstruct(raw, args)
+    clean, stages = _reconstruct(raw, args, allow_empty=gate.enabled, quality_rejected=rejected)
     repaired = clean.track.valid & ~clean.trusted
     aligned = None
     if reference is not None:
@@ -159,7 +210,8 @@ def _write_results(args: argparse.Namespace, folder: Path) -> None:
         if not aligned.valid.any():
             print("No references align with observation epochs. Check time base and reference gaps.")
 
-    _write_trajectory(folder / "trajectories.csv", clean, stages, aligned)
+    _write_trajectory(folder / "trajectories.csv", clean, stages, aligned,
+                      quality=quality, quality_rejected=rejected)
     plot_comparison(folder / "comparison.png", stages, reference, aligned, args.overlap_m)
 
     source_info = {"seed": args.seed} if args.command == "simulate" else {
@@ -178,6 +230,10 @@ def _write_results(args: argparse.Namespace, folder: Path) -> None:
         "outliers_rejected": int(np.count_nonzero(clean.rejected)),
         "interpolated": int(np.count_nonzero(repaired)),
     }
+    if gate.enabled:
+        metadata["quality_gate"] = asdict(gate)
+        metadata["quality_rejected"] = int(np.count_nonzero(rejected))
+        metadata["quality_unknown"] = int(np.count_nonzero(unknown))
     (folder / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
 
@@ -240,6 +296,62 @@ def _write_mode_results(args: argparse.Namespace, folder: Path) -> None:
         "observations": counts,
     }
     (folder / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_calibration(args: argparse.Namespace, folder: Path) -> None:
+    simulated = args.observations is None and args.reference is None
+    origin = None
+    if simulated:
+        if args.coordinates != "enu" or args.origin is not None or args.grid_step_s is not None:
+            raise ValueError("合成标定使用固定 ENU 和 4 Hz 时间轴。")
+        reference, raw, quality = simulate_quality(args.seed)
+        source = {"source": "simulation", "seed": args.seed, "route": "figure-eight"}
+        write_track(folder / "reference.csv", reference)
+        write_csv(folder / "observations.csv", ("time_s", *ENU_COLUMNS, *quality),
+                  zip(raw.t, *raw.xyz.T, *quality.values()))
+    else:
+        if not (args.observations and args.reference and args.profiles):
+            raise ValueError("CSV 标定须同时指定 --observations、--reference 和 --profiles。")
+        raw, reference, origin, quality = _load_observations(args, with_quality=True)
+        source = {"source": "csv", "input_coordinates": args.coordinates,
+                  "grid_step_s": args.grid_step_s, "observations": str(args.observations.resolve()),
+                  "reference": str(args.reference.resolve())}
+    candidates = read_profiles(args.profiles) if args.profiles else demo_profiles()
+    aligned = align_reference(reference, raw.t, args.reference_max_span_s)
+    if not aligned.valid.any():
+        raise ValueError("参考轨迹与观测没有可评估的共同历元，请检查时间基准。")
+
+    affected = np.zeros(len(raw.t), dtype=bool)
+    modes = {}
+    settings = {}
+    counts = []
+    observed = raw.valid
+    profiles = [CalibrationProfile("baseline", QualityGate(), {}), *candidates]
+    for profile in profiles:
+        params = {**_settings(args), **profile.parameters}
+        rejected, unknown = profile.quality.assess(observed, quality)
+        affected |= rejected
+        clean, stages = _reconstruct(raw, argparse.Namespace(**params), allow_empty=True,
+                                     quality_rejected=rejected)
+        modes[profile.name] = stages
+        settings[profile.name] = {"parameters": params, "quality": asdict(profile.quality)}
+        counts.append((profile.name, np.count_nonzero(rejected), np.count_nonzero(unknown),
+                       np.count_nonzero(clean.rejected),
+                       np.count_nonzero(clean.track.valid & ~clean.trusted),
+                       np.count_nonzero(clean.trusted)))
+
+    rows = compare_modes(aligned, modes, args.overlap_m, quality_affected=affected)
+    write_csv(folder / "metrics.csv", ("profile", *METRIC_COLUMNS), rows)
+    write_csv(folder / "summary.csv", ("profile", "quality_rejected", "quality_unknown",
+                                      "outliers_rejected", "interpolated", "trusted_fixes"), counts)
+    metadata = {
+        **source, "epochs": len(raw.t), "reference_epochs": int(np.count_nonzero(aligned.valid)),
+        "quality_affected_reference_epochs": int(np.count_nonzero(affected & aligned.valid)),
+        "origin_lat_lon_alt_wgs84": origin.tolist() if origin is not None else None,
+        "profiles": settings,
+    }
+    (folder / "run.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+                                     encoding="utf-8")
 
 
 def _convert_nmea(args: argparse.Namespace) -> None:

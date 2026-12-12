@@ -70,6 +70,33 @@ python -m venv .venv
 
 有 RMC 日期时，输出的 time_s 是 UTC Unix 秒。只有 GGA 或 RMC 日期为空时，可以添加 --date 2026-12-12 指定首历元的 UTC 日期。没有日期时，time_s 从首历元起按相对秒计算。参考 CSV 需要使用同一时间基准。
 
+## 质量字段过滤与参数标定
+
+`process` 可在孤立跳点检测前按接收机质量筛选观测。可选门限为 `--allowed-fix-quality`、`--min-satellites-used`、`--max-hdop`、`--max-vdop` 和 `--min-snr-dbhz`。启用某项门限时，CSV 需包含相应的 `fix_quality`、`satellites_used`、`hdop`、`vdop` 或 `snr_mean_dbhz` 列。使用 `convert-nmea` 导出的 CSV 即可保留这些字段。单个质量值缺失或无效时默认为保留观测，可用 `--missing-quality reject` 改为剔除。质量剔除的坐标仍保存在原始轨迹中，轨迹 CSV 用 `quality_rejected` 标记。
+
+~~~powershell
+.\.venv\Scripts\python.exe -m gnss_track process --observations receiver.csv --reference truth.csv --coordinates wgs84 --allowed-fix-quality 1 2 4 5 --min-satellites-used 6 --max-hdop 2.5
+.\.venv\Scripts\python.exe -m gnss_track calibrate --seed 42 --out outputs/quality-demo
+.\.venv\Scripts\python.exe -m gnss_track calibrate --observations receiver.csv --reference truth.csv --coordinates wgs84 --profiles profiles.json
+~~~
+
+`profiles.json` 使用候选数组。标定命令自动加入 `baseline`，使用相同的输入、参考轨迹和命令行基础参数。以下候选同时演示质量门限、观测噪声和过程噪声的配置。
+
+~~~json
+[
+  {"name": "hdop-4", "quality": {"max_hdop": 4}},
+  {
+    "name": "hdop-2.5-tuned",
+    "quality": {"max_hdop": 2.5, "min_satellites_used": 6, "missing_quality": "keep"},
+    "parameters": {"noise_h_m": 2.6, "noise_v_m": 4.1, "acceleration_psd": 1.4}
+  }
+]
+~~~
+
+候选可调整 `noise_h_m`、`noise_v_m`、`acceleration_psd`、`jump_threshold_m` 和 `max_interp_span_s`。前两项是观测标准差（米），`acceleration_psd` 是过程噪声谱密度（m²/s³），后两项分别是跳点门限（米）和插值端点最大跨度（秒）。
+
+`metrics.csv` 包含 `common`、`available`、`outage` 和 `quality_affected` 四种口径。`common` 使用所有候选和阶段共同有效的历元，`quality_affected` 使用任一候选按质量剔除的原始观测历元，`outage` 使用原始定位缺测的历元。`summary.csv` 汇总质量拒绝、质量未知、孤立跳点、插值和可信定位数量。`run.json` 保存每组实际参数。合成标定同时导出带质量列的输入 CSV 和参考 CSV。
+
 ## 处理和评估
 
 - **预处理**用左右邻点估计局部路径，根据三维偏差及加速度容许量识别孤立跳点。默认在线性插值的两个可信端点相距最多 2 秒时修复缺点。长缺口保留为缺失，供滤波和离线平滑处理。缺乏双侧邻点和连续成簇异常的场景需要结合数据质量字段扩展检测。

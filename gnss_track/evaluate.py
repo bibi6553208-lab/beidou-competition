@@ -57,6 +57,7 @@ def compare(
 
 def compare_modes(
     reference: Track, modes: dict[str, dict[str, Track]], threshold_m: float,
+    *, quality_affected: np.ndarray | None = None,
 ) -> list[tuple]:
     """用统一参考历元评估各模式，遮挡口径使用所有原始缺测的并集。"""
     tracks = [track for stages in modes.values() for track in stages.values()]
@@ -65,6 +66,9 @@ def compare_modes(
     common = np.logical_and.reduce([track.valid for track in tracks])
     outage = np.logical_or.reduce([~stages["raw"].valid for stages in modes.values()])
     scopes = _scope_masks(reference.valid, common, outage)
+    if quality_affected is not None:
+        affected = reference.valid & quality_affected
+        scopes += (("quality_affected", affected, affected),)
     return [(mode, *row) for mode, stages in modes.items()
             for row in _score(reference, stages, threshold_m, scopes)]
 

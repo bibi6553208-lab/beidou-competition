@@ -21,9 +21,13 @@ def preprocess(
     neighbor_window_s: float,
     max_accel_mps2: float,
     max_interp_span_s: float,
+    *, quality_rejected: np.ndarray | None = None,
 ) -> Preprocessed:
     t, xyz = observations.t, observations.xyz
-    observed = np.flatnonzero(observations.valid)
+    usable = observations.valid
+    if quality_rejected is not None:
+        usable &= ~quality_rejected
+    observed = np.flatnonzero(usable)
     rejected = np.zeros(len(t), dtype=bool)
 
     for j, index in enumerate(observed):
@@ -42,7 +46,7 @@ def preprocess(
         deviation = np.linalg.norm(xyz[index] - bridge, axis=2)
         rejected[index] = np.median(deviation - allowance) > jump_threshold_m
 
-    trusted = observations.valid & ~rejected
+    trusted = usable & ~rejected
     repaired = np.full_like(xyz, np.nan)
     repaired[trusted] = xyz[trusted]
     anchors = np.flatnonzero(trusted)

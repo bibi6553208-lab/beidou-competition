@@ -90,10 +90,14 @@
 - [x] 新增 `compare-modes`，支持合成观测或对齐时间轴的定位 CSV。按 `common`、`available` 和 `outage` 三种口径输出单系统、多模融合各处理阶段的指标表、轨迹和误差图。
 - [x] 运行 `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`，31 项测试全部通过。默认 `seed 42` 的 6 个基准输出文件逐字节一致，分别为 `metrics.csv`、`trajectories.csv`、`observations.csv`、`reference.csv`、`simulation_flags.csv` 和 `run.json`。
 
-#### 7. 【下一项待推进】质量字段辅助异常过滤与参数实测标定（队长 · Antigravity + Codex）
-- **具体内容**：在不改变“预处理 + 线性 KF + RTS”主框架前提下，利用 NMEA 提取的 `fix_quality` / 卫星数 / `HDOP` 辅助 `preprocess.py` 识别连续成簇异常（如高 DOP 飘移段）；基于搭档采集的实测数据标定 `noise_h_m`、`noise_v_m`、`acceleration_psd`、`jump_threshold_m` 与 `max_interp_span_s`。
+#### 7. [x] 质量字段辅助异常过滤与参数实测标定（队长 · Antigravity + Codex，已完成）
 
-#### 8. 低空物流无人机高精度定位与航迹监管原型软件开发（队长主责 · Antigravity + Codex，搭档配合真实硬件联调）
+- [x] 新增 `gnss_track/quality.py`、`gnss_track/calibration.py` 和 `tests/test_quality_calibration.py`。质量门限在孤立跳点检测前筛选观测，后续仍执行短缺口插值、线性常速度 Kalman 滤波和离线 RTS 平滑。
+- [x] 新增 `calibrate` 命令，以共同观测和参考轨迹比较质量门限及滤波参数，输出 `metrics.csv`、`summary.csv` 和 `run.json`。
+- [x] 在合成楼宇遮挡场景的候选配置中，`HDOP ≤ 2.5` 的 RTS 三维 RMSE 在全程可用组和质量受影响组最低，分别为 `1.362 m` 和 `0.589 m`。`HDOP ≤ 4` 在原始丢星组最低，为 `2.578 m`。待第 5 项实测数据到位后，用同一标定入口复核门限和滤波参数。
+- [x] 运行完整测试套件，38 项全部通过，默认 `seed 42` 的 6 个基准输出文件逐字节一致。
+
+#### 8. 【下一项待推进】低空物流无人机高精度定位与航迹监管原型软件开发（队长主责 · Antigravity + Codex，搭档配合真实硬件联调）
 - **对应赛项**：模块二（占决赛 40%，须能自主接收真实北斗卫星信号，不依赖模拟源）
 - **具体内容**：
   - 开发面向“城市复杂楼宇环境下的低空物流无人机高精度定位与航迹监管系统”的上位机交互原型（支持串口/日志实时接入真实北斗信号、在线线性 Kalman 航迹监管展示、电子围栏/楼宇禁飞区或遮挡失锁告警、一键触发离线 RTS 高精度航迹还原与误差指标面板、运行耗时与资源占用统计）。

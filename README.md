@@ -1,0 +1,74 @@
+
+# 北斗 / GNSS 轨迹后处理与评估
+
+输入已经解算的定位点，输出预处理轨迹、前向 Kalman 滤波轨迹、离线 RTS 平滑轨迹和精度对比。适用于赛题轨迹还原和评估环节。本工程的 CSV 对接约定适用于已解算定位点，规程中的接收机、卫星信号和定位解算环节属于上游。
+
+## 运行模拟
+
+演示航线以 4 Hz 采样，覆盖直飞、双向转弯、爬升和下降。模拟数据叠加三轴高斯噪声，并在多个历元注入独立跳点及三段连续遮挡。使用相同种子可复现数据。
+
+在工程目录运行。随工程保留的 Windows 虚拟环境已为本机配置好。
+
+~~~powershell
+.\.venv\Scripts\python.exe -m gnss_track simulate --seed 42
+~~~
+
+新环境需要 Python 3.10+。创建虚拟环境和安装依赖后，再运行上面的命令。
+
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+~~~
+
+默认每次在 `outputs` 下生成一个带时间戳的目录。`--out` 可指定新的输出目录。查看参数用 `python -m gnss_track simulate --help` 或 `python -m gnss_track process --help`。
+
+## 接入真实定位 CSV
+
+观测和参考使用相同坐标系、统一时间基准和 UTF-8 编码。`time_s` 是数值秒，可以使用共享起点的相对时间或 Unix 秒。读入时按时间排序，并检查每个时间戳唯一。多余列可保留。真实赛题文件使用其他列名、时间格式或高度基准时，可在导出时转换，也可扩展 `gnss_track/track.py` 内的 CSV 适配器。
+
+| 坐标格式 | 需要的列 | 含义 |
+| --- | --- | --- |
+| `enu`（默认） | `time_s,east_m,north_m,up_m` | 同一局部坐标原点的东、北、天坐标，单位为米 |
+| `wgs84` | `time_s,lat_deg,lon_deg,alt_m` | 纬度、经度用十进制度，高度用椭球高（米） |
+
+丢星时最好保留 `time_s`，坐标留空或填 `NaN`。若日志省略了整行，传入 `--grid-step-s` 指定正常采样间隔，程序将在超过 1.5 倍间隔的内部时间断档补入缺失历元，并保留原始观测的时间戳。WGS84 输入会转换到同一个局部 ENU 坐标系，默认使用首个有效观测为原点，或用 `--origin LAT LON ALT` 指定原点。实际使用时应先根据数据说明统一两条轨迹的高度基准。
+
+~~~powershell
+# 局部 ENU 坐标
+.\.venv\Scripts\python.exe -m gnss_track process --observations obs_enu.csv --reference ref_enu.csv
+
+# 经纬度 CSV，接收机以 5 Hz 输出，在遮挡期间省略整行
+.\.venv\Scripts\python.exe -m gnss_track process --observations obs_wgs84.csv --reference ref_wgs84.csv --coordinates wgs84 --grid-step-s 0.2
+~~~
+
+`--reference` 可省略，此时仍生成各阶段轨迹和对比图。有参考时，评估按时间匹配或在间隔合格的相邻参考点之间插值。`--reference-max-span-s` 控制参考插值跨度，参考轨迹的有效范围外留空。
+
+## 处理和评估
+
+- **预处理**用左右邻点估计局部路径，根据三维偏差及加速度容许量识别孤立跳点。默认在线性插值的两个可信端点相距最多 2 秒时修复缺点。长缺口保留为缺失，供滤波和离线平滑处理。缺乏双侧邻点和连续成簇异常的场景需要结合数据质量字段扩展检测。
+- **Kalman 滤波**用三维常速度状态模型，根据实际采样间隔更新状态。保留的实测坐标参与测量更新，缺点历元执行模型预测。插值点作为预处理轨迹单独导出。起始缺点留空，尾部缺点为外推值，持续遮挡越长，越依赖运动模型。
+- **RTS 平滑**沿时间逆序利用后续有效观测修正状态，适用于离线还原。`--noise-h-m`、`--noise-v-m` 和 `--acceleration-psd` 可按接收机噪声和飞行动力学调节。
+- **误差指标**中，RMSE 是三维位置误差平方均值的平方根，最大误差取最大的三维位置误差，CEP50 和 CEP95 是水平径向误差的第 50 和第 95 百分位。轨迹重合度在工程中定义为水平误差不超过 `--overlap-m` 的样本比例，默认阈值 5 米。赛题给出正式口径时，可在 `evaluate.py` 中替换对应指标。
+- **评估范围**包括共同有效时间点（便于逐阶段公平比较）、各阶段可用时间点和原始无观测时间点。覆盖率为对应行样本数占该范围内有参考值历元数的比例。共同有效组以全体对齐参考历元为覆盖率分母，便于对照原始观测覆盖情况。各组的误差以该行实际参与计算的样本为准。
+
+## 输出文件
+
+| 文件 | 用途 |
+| --- | --- |
+| `reference.csv`、`observations.csv` | 模拟真值和原始观测 |
+| `simulation_flags.csv` | 模拟条件标签，用于检查跳点及遮挡恢复 |
+| `trajectories.csv` | 原始、清洗、KF、RTS 和对齐参考坐标，以及缺失、跳点和插值标记 |
+| `metrics.csv`、`metrics.md` | 有参考时生成，分别用于程序读取和查看 |
+| `comparison.png` | 平面轨迹、三维轨迹、高程及水平误差。判断遮挡段时可看时间图中灰色阴影 |
+| `run.json` | 输入来源、参数、ENU 原点及处理计数 |
+
+## 模块
+
+| 模块 | 职责 |
+| --- | --- |
+| `simulate.py` | 航线和观测误差模拟 |
+| `track.py` | 轨迹对象、CSV 读写、缺失历元与坐标转换 |
+| `preprocess.py` | 孤立跳点检测与短缺口插值 |
+| `kalman.py` | Kalman 滤波与 RTS 平滑 |
+| `evaluate.py` | 按时间对齐与指标计算 |
+| `report.py`、`cli.py` | 出图、报告和命令行流程 |

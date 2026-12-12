@@ -43,6 +43,17 @@ python -m venv .venv
 
 `--reference` 可省略，此时仍生成各阶段轨迹和对比图。有参考时，评估按时间匹配或在间隔合格的相邻参考点之间插值。`--reference-max-span-s` 控制参考插值跨度，参考轨迹的有效范围外留空。
 
+## 转换接收机 NMEA-0183 日志
+
+将接收机配置为 WGS84，并导出逐行的 GGA、RMC、GSA、GSV 报文。转换命令校验报文并按 UTC 时刻合并 GGA 和 RMC，将无效定位保留为空坐标的历元。GGA 的正高加大地水准面分离量得到椭球高。缺少完整三维定位时仍保留该历元。CSV 附带定位质量、使用及可见卫星数、HDOP、VDOP 和平均 SNR。GSA/GSV 质量字段归入日志中最近一条 GGA 或 RMC 的历元。[GGA 字段说明](https://docs.novatel.com/OEM7/Content/Logs/GPGGA.htm) · [GSV 字段说明](https://docs.novatel.com/OEM7/Content/Logs/GPGSV.htm)
+
+~~~powershell
+.\.venv\Scripts\python.exe -m gnss_track convert-nmea --input receiver.nmea --out outputs/observations_wgs84.csv
+.\.venv\Scripts\python.exe -m gnss_track process --observations outputs/observations_wgs84.csv --reference ref_wgs84.csv --coordinates wgs84
+~~~
+
+有 RMC 日期时，输出的 time_s 是 UTC Unix 秒。只有 GGA 或 RMC 日期为空时，可以添加 --date 2026-12-12 指定首历元的 UTC 日期。没有日期时，time_s 从首历元起按相对秒计算。参考 CSV 需要使用同一时间基准。
+
 ## 处理和评估
 
 - **预处理**用左右邻点估计局部路径，根据三维偏差及加速度容许量识别孤立跳点。默认在线性插值的两个可信端点相距最多 2 秒时修复缺点。长缺口保留为缺失，供滤波和离线平滑处理。缺乏双侧邻点和连续成簇异常的场景需要结合数据质量字段扩展检测。

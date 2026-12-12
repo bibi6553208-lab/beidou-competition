@@ -2,7 +2,7 @@
 """Command-line entry points for simulated and recorded GNSS trajectories."""
 
 import argparse
-from datetime import datetime
+from datetime import date, datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +11,7 @@ import numpy as np
 
 from .evaluate import METRIC_COLUMNS, align_reference, compare
 from .kalman import filter_and_smooth
+from .nmea import NMEA_COLUMNS, read_nmea
 from .preprocess import preprocess
 from .report import plot_comparison, write_table
 from .simulate import simulate
@@ -59,6 +60,11 @@ def _parser() -> argparse.ArgumentParser:
                       help="fixed WGS84 ENU origin, defaulting to the first valid observation")
     data.add_argument("--grid-step-s", type=_positive,
                       help="nominal sample interval for adding absent epochs inside long gaps")
+    converter = commands.add_parser("convert-nmea", help="将 NMEA-0183 日志转换为 WGS84 CSV")
+    converter.add_argument("--input", type=Path, required=True, help="接收机 NMEA 日志")
+    converter.add_argument("--out", type=Path, required=True, help="输出 CSV 路径")
+    converter.add_argument("--date", type=date.fromisoformat,
+                           help="无 RMC 日期时，指定首历元 UTC 日期（YYYY-MM-DD）")
     for command in (demo, data):
         command.add_argument("--out", type=Path, help="new folder for completed results")
         for flag, default, help_text in PARAMETERS:
@@ -140,9 +146,29 @@ def _write_results(args: argparse.Namespace, folder: Path) -> None:
     (folder / "run.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
 
+def _convert_nmea(args: argparse.Namespace) -> None:
+    records = read_nmea(args.input, args.date)
+    output = args.out.resolve()
+    if output.exists():
+        raise ValueError(f"输出文件已存在，请指定新的 --out 路径：{output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".nmea-", dir=output.parent) as scratch:
+        csv_file = Path(scratch) / "converted.csv"
+        write_csv(csv_file, NMEA_COLUMNS, records.rows)
+        csv_file.rename(output)
+    print(f"输出 {len(records.rows)} 个历元（{records.time_basis}）：{output}")
+    print(f"跳过校验失败的报文 {records.bad_checksum} 条，字段异常的报文 {records.malformed} 条。")
+
+
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
+    if args.command == "convert-nmea":
+        try:
+            _convert_nmea(args)
+        except (OSError, ValueError) as error:
+            parser.exit(status=2, message=f"转换失败：{error}\n")
+        return
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output = (args.out or Path("outputs") / f"{args.command}-{timestamp}").resolve()
     try:

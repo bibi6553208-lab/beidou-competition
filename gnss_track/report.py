@@ -101,8 +101,12 @@ def plot_comparison(
     spatial.set(title="Three-dimensional trajectory",
                 xlabel="East (m)", ylabel="North (m)", zlabel="Up (m)")
     limits = np.concatenate([track.xyz[track.valid] for track in series.values()])
-    span = np.ptp(limits, axis=0)
-    spatial.set_box_aspect(np.maximum(span, np.max(span) / 4 + 1e-6))
+    if len(limits):
+        span = np.ptp(limits, axis=0)
+        spatial.set_box_aspect(np.maximum(span, np.max(span) / 4 + 1e-6))
+    else:
+        plan.text(0.5, 0.5, "No position fixes", ha="center", va="center",
+                  transform=plan.transAxes)
     spatial.xaxis.set_major_locator(MaxNLocator(5))
     spatial.yaxis.set_major_locator(MaxNLocator(5))
     spatial.zaxis.set_major_locator(MaxNLocator(4))

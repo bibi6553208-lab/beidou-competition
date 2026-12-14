@@ -104,7 +104,27 @@ def _parser() -> argparse.ArgumentParser:
     modes.add_argument("--reference", type=Path, help="两模式共用的参考 CSV")
     modes.add_argument("--coordinates", choices=("enu", "wgs84"), default="enu",
                        help="输入 CSV 坐标格式")
-    for command in (demo, data, modes, calibration):
+    field = commands.add_parser("fill-field-report", help="从 NMEA 生成现场指标并回填两份 Markdown")
+    field.add_argument("--nmea", type=Path, required=True, help="现场接收机原始 NMEA 日志")
+    field.add_argument("--run-id", required=True, help="唯一航段编号，仅用字母、数字、连字符和下划线")
+    field.add_argument("--scene", required=True, choices=("开阔", "半遮挡", "重遮挡"))
+    field.add_argument("--mode", required=True, choices=("单模", "多模"))
+    field.add_argument("--reference", type=Path, help="同时间基准的独立参考轨迹 CSV")
+    field.add_argument("--reference-coordinates", choices=("enu", "wgs84"), default="wgs84")
+    field.add_argument("--origin", type=_finite, nargs=3, metavar=("LAT", "LON", "ALT"),
+                       help="局部 ENU 原点经纬度和椭球高，参考使用 ENU 时必填")
+    field.add_argument("--date", type=date.fromisoformat, help="无 RMC 日期时指定首历元 UTC 日期")
+    field.add_argument("--grid-step-s", type=_positive, help="用于补入缺失历元的名义采样间隔")
+    field.add_argument("--cpu-pct", type=_finite, help="现场测得的进程 CPU 占用百分比（0–100）")
+    field.add_argument("--memory-mib", type=_finite, help="现场测得的进程工作集（MiB）")
+    field.add_argument("--peak-memory-mib", type=_finite, help="现场测得的峰值工作集（MiB）")
+    field.add_argument("--first-fix-s", type=_finite, help="现场计时的首定位耗时（s）")
+    field.add_argument("--convergence-s", type=_finite, help="按现场判据测得的收敛耗时（s）")
+    field.add_argument("--reacquisition-s", type=_finite, help="遮挡解除至有效三维定位的实测耗时（s）")
+    field.add_argument("--measurement-notes", help="测量条件、方法、阈值和备注")
+    field.add_argument("--docs-dir", type=Path, default=Path("docs/report"), help="两份 Markdown 所在目录")
+    field.add_argument("--preview", action="store_true", help="仅在输出目录生成回填副本")
+    for command in (demo, data, modes, calibration, field):
         command.add_argument("--out", type=Path, help="new folder for completed results")
         for flag, default, help_text in PARAMETERS:
             command.add_argument(f"--{flag}", type=_positive, default=default,
@@ -158,22 +178,35 @@ def _settings(args: argparse.Namespace) -> dict[str, float]:
     return {name: getattr(args, name) for name in names}
 
 
-def _load_observations(args: argparse.Namespace, *, with_quality: bool):
+def _load_observations(
+    args: argparse.Namespace, *, with_quality: bool, allow_empty: bool = False,
+    reference_coordinates: str | None = None,
+):
     """加载观测和参考，在补历元时保持质量值与原始时间戳一一对应。"""
     columns = WGS84_COLUMNS if args.coordinates == "wgs84" else ENU_COLUMNS
+    ref_coordinates = reference_coordinates or args.coordinates
+    ref_columns = WGS84_COLUMNS if ref_coordinates == "wgs84" else ENU_COLUMNS
     if with_quality:
         raw, quality = read_track_with_quality(args.observations, columns)
     else:
         raw, quality = read_track(args.observations, columns), {}
-    reference = read_track(args.reference, columns) if args.reference else None
-    if not raw.valid.any():
+    reference = read_track(args.reference, ref_columns) if args.reference else None
+    if not allow_empty and not raw.valid.any():
         raise ValueError("Observation CSV contains no valid position fixes.")
     origin = None
     if args.coordinates == "wgs84":
-        origin = np.asarray(args.origin) if args.origin else raw.xyz[raw.valid][0].copy()
-        raw = to_enu(raw, origin)
-        if reference is not None:
-            reference = to_enu(reference, origin)
+        if reference is not None and ref_coordinates == "enu" and args.origin is None:
+            raise ValueError("使用 ENU 参考时须用 --origin 指定与参考一致的 WGS84 原点。")
+        if args.origin is not None:
+            origin = np.asarray(args.origin)
+        elif raw.valid.any():
+            origin = raw.xyz[raw.valid][0].copy()
+        elif reference is not None and reference.valid.any():
+            origin = reference.xyz[reference.valid][0].copy()
+        if origin is not None:
+            raw = to_enu(raw, origin)
+            if reference is not None and ref_coordinates == "wgs84":
+                reference = to_enu(reference, origin)
     elif args.origin:
         raise ValueError("--origin requires --coordinates wgs84.")
     if args.grid_step_s is not None:
@@ -404,6 +437,12 @@ def main() -> None:
         if output.exists():
             raise ValueError(f"Output path already exists: {output}. Choose a new --out path.")
         output.parent.mkdir(parents=True, exist_ok=True)
+        if args.command == "fill-field-report":
+            from .field_report import fill_field_report
+
+            fill_field_report(args, output)
+            print(f"输出目录：{output}")
+            return
         # Publish the whole result only after all exports succeed.
         with TemporaryDirectory(prefix=".gnss-", dir=output.parent) as scratch:
             folder = Path(scratch) / "result"

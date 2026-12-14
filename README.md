@@ -84,6 +84,22 @@ python -m venv .venv
 
 有 RMC 日期时，输出的 time_s 是 UTC Unix 秒。只有 GGA 或 RMC 日期为空时，可以添加 --date 2026-12-12 指定首历元的 UTC 日期。没有日期时，time_s 从首历元起按相对秒计算。参考 CSV 需要使用同一时间基准。
 
+## 12.27 现场实测一键评估与回填
+
+1. **采集**。用接收机侧工具保存已结束采集的 NMEA 文件。登记航段、开阔/半遮挡/重遮挡和单模/多模，准备对齐的独立参考 CSV 及现场计时或资源测量值。
+2. **运行**。从仓库根目录执行下面的命令，每个航段指定唯一 `--run-id`，并使用新的 `--out` 目录。
+3. **核对**。查看 `comparison.png` 和 `metrics.md`，核对两份回填文档，并补齐现场设备、实测依据和其他待填项。[现场实测与快速演练清单](docs/report/12.27现场实测与快速演练清单.md) · [测试与性能评估报告](docs/report/测试与性能评估报告.md)
+
+~~~powershell
+.\.venv\Scripts\python.exe -m gnss_track fill-field-report --nmea 'data/raw/receiver.nmea' --reference 'data/processed/truth.csv' --run-id open-01 --scene 开阔 --mode 单模 --out outputs/field-open-01
+~~~
+
+- 可省略 `--reference`，工具仍会统计原始定位覆盖率、字段质量和缺测，并绘制轨迹与观测可用性，精度项保持待填。
+- 参考默认使用 WGS84。用 `--reference-coordinates enu --origin LAT LON ALT` 对接 ENU 真值，原点与参考一致。两者时间轴统一使用 UTC Unix 秒或首历元相对秒；仅在 NMEA 没有 RMC 日期而参考使用 UTC 时补 `--date YYYY-MM-DD`。日志省略完整缺测行时，指定 `--grid-step-s` 为实际采样间隔。
+- 有实测值时可加 `--cpu-pct`、`--memory-mib`、`--peak-memory-mib`、`--first-fix-s`、`--convergence-s`、`--reacquisition-s` 和 `--measurement-notes`。值为 0 的测量也会记录。重获与收敛耗时采用现场计时，日志中的原始缺测段单独统计。
+- 默认更新 `docs/report/` 中两份文档对应的表格，新增航段保留已有记录。演练或预览时加 `--preview`，回填结果只写到输出目录的 `reports/`。用 `--docs-dir` 指向两份原模板的副本，可在独立目录填写。
+- 输出目录包含原始历元 `observations_wgs84.csv`、处理轨迹 `trajectories.csv`、`comparison.png`、含质量统计与文件 SHA-256 的 `run.json` 及回填文档副本。提供并对齐参考时，同时生成三口径四阶段的 `metrics.csv` 和 `metrics.md`。
+
 ## 质量字段过滤与参数标定
 
 `process` 可在孤立跳点检测前按接收机质量筛选观测。可选门限为 `--allowed-fix-quality`、`--min-satellites-used`、`--max-hdop`、`--max-vdop` 和 `--min-snr-dbhz`。启用某项门限时，CSV 需包含相应的 `fix_quality`、`satellites_used`、`hdop`、`vdop` 或 `snr_mean_dbhz` 列。使用 `convert-nmea` 导出的 CSV 即可保留这些字段。单个质量值缺失或无效时默认为保留观测，可用 `--missing-quality reject` 改为剔除。质量剔除的坐标仍保存在原始轨迹中，轨迹 CSV 用 `quality_rejected` 标记。

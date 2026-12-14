@@ -5,10 +5,12 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+from os.path import relpath
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import numpy as np
 
@@ -23,6 +25,10 @@ REPORT = "测试与性能评估报告.md"
 CHECKLIST = "12.27现场实测与快速演练清单.md"
 PENDING = "【待实测】"
 MISSING = "—"
+INLINE_LINK = re.compile(
+    r"(?P<lead>(?<!\\)\[[^\[\]\r\n]+\]\([ \t]*)"
+    r"""(?P<target><[^<>\r\n]+>|[^\s<>()]+)(?=[ \t]*[)"'])"""
+)
 MEASUREMENTS = (
     ("first_fix_s", "首定位", "s"),
     ("convergence_s", "收敛", "s"),
@@ -232,10 +238,35 @@ def _document_lock(docs: Path):
         lock.rmdir()
 
 
+def _preview_links(text: str, source: Path, preview_dir: Path, drafts) -> str:
+    """按发布后的副本位置重算相对链接，互链继续指向本次副本。"""
+    def replace(match: re.Match) -> str:
+        raw = match["target"]
+        link = urlsplit(raw[1:-1] if raw.startswith("<") else raw)
+        if not link.path or link.scheme or link.netloc or link.path.startswith(("/", "\\")):
+            return match[0]
+
+        original = (source.parent / unquote(link.path)).resolve()
+        target = preview_dir / original.name if original in drafts else original
+        try:
+            location = quote(Path(relpath(target, preview_dir)).as_posix())
+        except ValueError:
+            # Windows 的输出目录和源材料可以位于不同盘符。
+            location = target.as_uri()
+        new = urlunsplit(("", "", location, link.query, link.fragment))
+        if raw.startswith("<"):
+            new = f"<{new}>"
+        return match["lead"] + new
+
+    return INLINE_LINK.sub(replace, text)
+
+
 def _publish(folder: Path, output: Path, drafts, lock: Path | None) -> None:
     snapshot = folder / "reports"
     snapshot.mkdir()
     for path, (_, after) in drafts.items():
+        if lock is None:
+            after = _preview_links(after.decode("utf-8"), path, output / "reports", drafts).encode("utf-8")
         (snapshot / path.name).write_bytes(after)
     if lock is None:
         folder.rename(output)

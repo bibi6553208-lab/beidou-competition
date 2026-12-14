@@ -4,12 +4,14 @@ import csv
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 from gnss_track.field_report import CHECKLIST, REPORT, _publish
 from gnss_track.track import WGS84_COLUMNS, read_track, to_enu, write_csv, write_track
@@ -93,7 +95,26 @@ class FieldReportTests(unittest.TestCase):
         self.assertIn("质量门限标定", report)
 
     def test_no_reference_preview_keeps_templates_and_accuracy_pending(self):
-        """预览保留两个源文档，同时输出无参考的轨迹与覆盖率。"""
+        """预览保留源文档，重定位副本链接，并输出无参考的轨迹与覆盖率。"""
+        project = self.root / "源 (材料)"
+        links = {
+            (REPORT, "本科组规程摘要"): "docs/rules/BRICS2026-ST-170-本科组规程摘要.md",
+            (REPORT, "图表归档"): "docs/report/figures/README.md",
+            (REPORT, "评估实现"): "gnss_track/evaluate.py",
+            (REPORT, "核心算法数学模型与公式推导"): "docs/report/核心算法数学模型与公式推导.md",
+            (REPORT, "创新点与答辩要点"): "docs/report/创新点与答辩要点.md",
+            (CHECKLIST, "高清图表归档"): "docs/report/figures/README.md",
+            (CHECKLIST, "一键回填说明"): "README.md",
+        }
+        for relative in {*links.values(), f"docs/report/{REPORT}", f"docs/report/{CHECKLIST}"}:
+            target = project / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO / relative, target)
+        self.docs = project / "docs" / "report"
+        external = "[外部网页](https://example.org/a?q=1#open)"
+        anchor = "[本页锚点](#2-快速演练与通过条件)"
+        with (self.docs / CHECKLIST).open("a", encoding="utf-8") as file:
+            file.write(f"\n{external} · {anchor}\n")
         before = self.document_bytes()
         output, _ = self.run_field("preview", "--preview")
         self.assertEqual(self.document_bytes(), before)
@@ -106,6 +127,29 @@ class FieldReportTests(unittest.TestCase):
             preview = (output / "reports" / name).read_text(encoding="utf-8")
             self.assertIn("未提供独立参考", preview)
             self.assertIn("399/481", preview)
+
+        snapshot = output / "reports"
+
+        def destination(name, label):
+            text = (snapshot / name).read_text(encoding="utf-8")
+            match = re.search(rf"\[{re.escape(label)}\]\(([^)]+)\)", text)
+            self.assertIsNotNone(match, (name, label))
+            return urlsplit(match[1])
+
+        for (name, label), target in links.items():
+            href = destination(name, label)
+            resolved = (snapshot / unquote(href.path)).resolve()
+            self.assertTrue(resolved.is_file(), (label, href.path))
+            self.assertEqual(resolved, project / target)
+        href = destination(CHECKLIST, "一键回填说明")
+        self.assertEqual(href.fragment, "1227-现场实测一键评估与回填")
+        href = destination(CHECKLIST, "测试与性能评估报告第 5 节")
+        self.assertEqual(unquote(href.path), REPORT)
+        self.assertEqual(href.fragment, "5-真实北斗实测记录与现场填表")
+        href = destination(REPORT, "现场实测与快速演练清单")
+        self.assertEqual(unquote(href.path), CHECKLIST)
+        self.assertIn(external, preview)
+        self.assertIn(anchor, preview)
 
     def test_append_new_run_preserves_manual_record_and_rejects_duplicate(self):
         """保留已填记录和人工修改，同编号重复运行不覆盖证据。"""
